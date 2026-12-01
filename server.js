@@ -1,6 +1,12 @@
 /**
  * Thanawya World API — Protected Backend
- * VERSION v1.8.4 — multi-source stream + credential hardening + anti-bulk-download
+ * VERSION v1.9.3-auto-player-js
+ * - primary source = Coursatk (when token present)
+ * - full stream-weave v3: key-ticket + key_seed + server-side AES-128 decrypt
+ * - FIX: preserve signed CDN URLs (cloud3.cloudfrount.shop / expires+token)
+ * - FIX: do NOT send Bearer to signed CDNs (breaks token)
+ * - AUTO: downloads player.js itself (no need to upload player.stream-weave.cache.js)
+ * - segments delivered already decrypted (no client AES needed)
  */
 import express from "express";
 import cors from "cors";
@@ -190,7 +196,7 @@ const DATA_DIR = path.join(__dirname, "data");
 const MEDIA_DIR = path.join(DATA_DIR, "media");
 const TEMP_DIR = path.join(DATA_DIR, "temp_files");
 try { fs.mkdirSync(MEDIA_DIR, { recursive: true }); fs.mkdirSync(TEMP_DIR, { recursive: true }); } catch {}
-const APP_VERSION = "v1.9.0-mesari";
+const APP_VERSION = "v1.9.3-auto-player-js";
 
 process.on("unhandledRejection", (r) => console.error("[unhandledRejection]", (r && r.stack) || r));
 process.on("uncaughtException", (e) => console.error("[uncaughtException]", (e && e.stack) || e));
@@ -311,6 +317,13 @@ if (UPSTREAM_PROXY && ProxyAgent) {
 if (UPSTREAM_RELAY_URL) console.log("[API] UPSTREAM_RELAY_URL:", UPSTREAM_RELAY_URL);
 
 const UA_PROFILES = [
+  {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 16; SM-X216B Build/BP2A.250605.031.A3) AppleWebKit/537.36 (KHTML, like Gecko) Txmxbwtyp/4.0 Chrome/157.0.8103.50 Safari/537.36",
+    "X-Requested-With": "com.mycompany.app.soulbrowser",
+    Origin: "https://coursatk.online",
+    Referer: "https://coursatk.online/",
+    Accept: "*/*"
+  },
   {
     "User-Agent": "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Mobile Safari/537.36",
     "X-Requested-With": "com.mycompany.app.soulbrowser",
@@ -632,6 +645,8 @@ const CONFIG = {
     "floravon.shop",
     "suo2.floravon.online",
     "c-cdn.online",
+    "cloud3.cloudfrount.shop",
+    "cloudfrount.shop",
     "thanawica.com",
     "www.thanawica.com",
     "b-cdn.net",
@@ -662,7 +677,7 @@ const CONFIG = {
   STREAM_ORIGIN: "https://coursatk.online",
   STREAM_REFERER: "https://coursatk.online/",
   STREAM_X_REQUESTED_WITH: "com.mycompany.app.soulbrowser",
-  STREAM_UA: "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 Chrome/153.0.0.0 Mobile Safari/537.36",
+  STREAM_UA: "Mozilla/5.0 (Linux; Android 16; SM-X216B Build/BP2A.250605.031.A3) AppleWebKit/537.36 (KHTML, like Gecko) Txmxbwtyp/4.0 Chrome/157.0.8103.50 Safari/537.36",
   PLAYER_JS: "https://player.stream-weave.com/assets/player.js?v=3.0.0",
   FIREBASE: (process.env.FIREBASE_URL || "https://plus-f09b5-default-rtdb.firebaseio.com").replace(/\/$/, ""),
   BOOTSTRAP_ADMIN: {
@@ -1447,28 +1462,87 @@ function requireBootstrap(req, res, next) {
   next();
 }
 
-// Decrypt utils
+// Decrypt utils — بيتحمّل لوحده من النت (مش محتاج ترفع player.stream-weave.cache.js)
 let decryptPlaybackKeyFn = null;
+let cryptoLoadAttempted = false;
+
+function normalizePlayerSource(source) {
+  if (!source || typeof source !== "string") return null;
+  let s = source;
+  const lines = s.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length && lines[i] && !/^\s*(function|\(function|!function|var |const |let |\/\*|\/\/)/.test(lines[i])) i++;
+  if (i > 0) s = lines.slice(i).join("\n");
+  const cssIdx = s.indexOf("/* streamweave:embedded-css");
+  if (cssIdx > 0) s = s.slice(0, cssIdx);
+  s = s.replace(/\/\/[#@]\s*sourceMappingURL=.*$/gm, "");
+  return s.length > 500 ? s : null;
+}
+
+async function fetchPlayerJsSource() {
+  const urls = [
+    CONFIG.PLAYER_JS,
+    "https://player.stream-weave.com/assets/player.js?v=3.0.0",
+    "https://player.stream-weave.com/assets/player.js",
+    "https://api.stream-weave.com/assets/player.js"
+  ];
+  const headers = {
+    "User-Agent": CONFIG.STREAM_UA || "Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 Chrome/157.0.0.0 Mobile Safari/537.36",
+    Accept: "*/*",
+    Origin: "https://coursatk.online",
+    Referer: "https://coursatk.online/"
+  };
+  let lastErr = null;
+  for (const url of [...new Set(urls.filter(Boolean))]) {
+    try {
+      const r = await fetchT(url, { headers }, { timeout: 18_000, retries: 2 });
+      if (!r.ok) {
+        lastErr = new Error(`player.js HTTP ${r.status} from ${url}`);
+        continue;
+      }
+      const textBody = await r.text();
+      const cleaned = normalizePlayerSource(textBody);
+      if (cleaned) {
+        console.log("[crypto] fetched player.js len=", cleaned.length, "from", String(url).slice(0, 70));
+        return cleaned;
+      }
+      lastErr = new Error("player.js too short/invalid");
+    } catch (e) {
+      lastErr = e;
+      console.warn("[crypto] fetch player.js fail:", String(url).slice(0, 50), e.message);
+    }
+  }
+  throw lastErr || new Error("player.js unavailable");
+}
 
 async function loadDecryptionUtils() {
+  cryptoLoadAttempted = true;
   const cachePath = path.join(__dirname, "player.stream-weave.cache.js");
   let source = null;
-  try { if (fs.existsSync(cachePath)) source = fs.readFileSync(cachePath, "utf8"); } catch {}
-  // نظّف أي سطر هيدر مش JS (زي رابط الملف)
-  if (source) {
-    const lines = source.split(/\r?\n/);
-    let i = 0;
-    while (i < lines.length && lines[i] && !/^\s*(function|\(function|!function|var |const |let |\/\*|\/\/)/.test(lines[i])) i++;
-    if (i > 0) source = lines.slice(i).join("\n");
-    const cssIdx = source.indexOf("/* streamweave:embedded-css");
-    if (cssIdx > 0) source = source.slice(0, cssIdx);
+
+  // 1) كاش محلي لو موجود
+  try {
+    if (fs.existsSync(cachePath)) {
+      const raw = fs.readFileSync(cachePath, "utf8");
+      source = normalizePlayerSource(raw);
+      if (source) console.log("[crypto] using local player.stream-weave.cache.js");
+    }
+  } catch {}
+
+  // 2) لو مفيش كاش → حمّل من النت تلقائيًا
+  if (!source) {
+    try {
+      source = await fetchPlayerJsSource();
+      try { fs.writeFileSync(cachePath, source, "utf8"); } catch (e) {
+        console.warn("[crypto] cache write skip:", e.message);
+      }
+    } catch (e) {
+      console.warn("[crypto] player.js download failed — fallback-only mode:", e.message);
+      decryptPlaybackKeyFn = null;
+      return false;
+    }
   }
-  if (!source || source.length < 1000) {
-    const r = await fetch(CONFIG.PLAYER_JS, { headers: { "User-Agent": "Mozilla/5.0", Accept: "*/*" }, signal: AbortSignal.timeout(15_000) });
-    if (!r.ok) throw new Error(`player.js HTTP ${r.status}`);
-    source = await r.text();
-    try { fs.writeFileSync(cachePath, source); } catch {}
-  }
+
   const { webcrypto } = crypto;
   const sandbox = {
     window: {}, self: {}, globalThis: {}, global: {},
@@ -1503,31 +1577,59 @@ async function loadDecryptionUtils() {
   };
   sandbox.window = sandbox; sandbox.self = sandbox; sandbox.globalThis = sandbox; sandbox.global = sandbox;
   sandbox.top = sandbox; sandbox.parent = sandbox;
+
   try {
-    vm.runInNewContext(source, sandbox, { timeout: 12_000 });
+    vm.runInNewContext(source, sandbox, { timeout: 15_000 });
   } catch (e) {
     console.warn("[crypto] player.js vm partial/fail:", e && e.message ? e.message : e);
   }
-  // ابحث عن DecryptionUtils بأي اسم
+
   let du = sandbox.DecryptionUtils || sandbox.decryptionUtils || null;
   if (!du?.decryptPlaybackKey) {
-    for (const k of Object.getOwnPropertyNames(sandbox)) {
-      try {
-        const v = sandbox[k];
-        if (v && typeof v === "object" && typeof v.decryptPlaybackKey === "function") { du = v; break; }
-        if (v && typeof v === "function" && k.toLowerCase().includes("decrypt") && v.length >= 1) {
-          // function itself
-        }
-      } catch {}
+    const queue = [sandbox];
+    const seen = new Set();
+    while (queue.length && !du?.decryptPlaybackKey) {
+      const obj = queue.shift();
+      if (!obj || typeof obj !== "object" || seen.has(obj)) continue;
+      seen.add(obj);
+      let names = [];
+      try { names = Object.getOwnPropertyNames(obj); } catch { continue; }
+      for (const k of names) {
+        try {
+          const v = obj[k];
+          if (v && typeof v === "object" && typeof v.decryptPlaybackKey === "function") {
+            du = v;
+            break;
+          }
+          if (v && typeof v === "object" && seen.size < 100) queue.push(v);
+        } catch {}
+      }
     }
   }
+
   if (du?.decryptPlaybackKey) {
     decryptPlaybackKeyFn = du.decryptPlaybackKey.bind(du);
-    console.log("[crypto] ready (DecryptionUtils)");
-  } else {
-    decryptPlaybackKeyFn = null;
-    console.warn("[crypto] DecryptionUtils غير متاح في player.js الجديد — استخدام fallback keys (plain/CDN)");
+    console.log("[crypto] ready (DecryptionUtils.decryptPlaybackKey)");
+    return true;
   }
+
+  decryptPlaybackKeyFn = null;
+  console.warn("[crypto] DecryptionUtils غير موجود — fallback (key.bin + key_seed + sample TS)");
+  return false;
+}
+
+// إعادة محاولة كل 5 دقايق لو فشل أول مرة
+function scheduleCryptoRetry() {
+  if (decryptPlaybackKeyFn) return;
+  setTimeout(async () => {
+    try {
+      console.log("[crypto] retry loadDecryptionUtils...");
+      await loadDecryptionUtils();
+    } catch (e) {
+      console.warn("[crypto] retry failed:", e.message);
+    }
+    if (!decryptPlaybackKeyFn) scheduleCryptoRetry();
+  }, 5 * 60_000).unref();
 }
 
 async function unwrapKey(wrappedBuf, videoId) {
@@ -2045,6 +2147,8 @@ async function streamFetch(session, url, extra = {}, clientHeaders = null) {
     let host = "";
     try { host = new URL(url).hostname.toLowerCase(); } catch {}
     const isFloravon = /floravon\./i.test(host) || /\.floravon\./i.test(host);
+    const isCloudfrount = /cloudfrount\./i.test(host);
+    const isSignedCdn = isFloravon || isCloudfrount || /[?&](expires|token)=/i.test(url);
     const isSw = /stream-weave\.com$/i.test(host) || host.endsWith(".stream-weave.com");
     headers = {
       Accept: "*/*",
@@ -2053,8 +2157,8 @@ async function streamFetch(session, url, extra = {}, clientHeaders = null) {
       Referer: CONFIG.STREAM_REFERER,
       "User-Agent": ch["user-agent"] || CONFIG.STREAM_UA
     };
-    // floravon CDN موقّع بـ token في الـ query — متبعتش Bearer (أحيانًا يبوّظ)
-    if (!isFloravon && session.token) {
+    // CDN موقّع بـ token/expires في الـ query — متبعتش Bearer (بيبوّظ التوقيع)
+    if (!isSignedCdn && session.token) {
       headers.Authorization = `Bearer ${session.token}`;
       headers["X-Requested-With"] = CONFIG.STREAM_X_REQUESTED_WITH;
     }
@@ -3470,14 +3574,16 @@ function contentSource() {
   if (raw === "thanawica" || process.env.THANAWICA_PRIMARY === "1") return "thanawica";
   if (raw === "mesari" || process.env.MESARI_PRIMARY === "1") return "mesari";
   if (raw === "taleb" || process.env.TALEB_PRIMARY === "1") return "taleb";
-  if (raw === "coursatk") return "coursatk";
-  // auto: ثانويكا أولاً لو مفعّلة
+  if (raw === "coursatk" || process.env.COURSATK_PRIMARY === "1") return "coursatk";
+  // default = Coursatk (المصدر الأصلي) — كل حاجة من كورساتك
+  if (getCoursatkTokenSync()) return "coursatk";
+  // fallbacks
   if (CONFIG.THANAWICA_ENABLED !== false && process.env.THANAWICA_ENABLED !== "0") {
     return "thanawica";
   }
   if (String(process.env.MESARI_AUTH_TOKEN || "").trim()) return "mesari";
   if (String(process.env.TALEB_DEVICE || "").trim() && String(process.env.TALEB_SESSION || "").trim()) return "taleb";
-  return "thanawica";
+  return "coursatk";
 }
 function useTalebAsPrimary() {
   return contentSource() === "taleb";
@@ -3700,19 +3806,41 @@ app.get("/api/subjects/:id", requireStudent, async (req, res) => {
     const cacheKey = `subjects:year:${yearId}`;
     let yearList = cacheGet(cacheKey);
     let yearData = { success: true, message: "Success", data: yearList };
+    let upstreamFailed = false;
     if (!yearList) {
-      yearData = await coalesce("up:subjects:" + yearId, () => upstreamJson(`/user/subjects/${encodeURIComponent(yearId)}`));
-      yearList = Array.isArray(yearData.data) ? yearData.data : [];
-      cacheSet(cacheKey, yearList, 15 * 60_000);
+      try {
+        yearData = await coalesce("up:subjects:" + yearId, () => upstreamJson(`/user/subjects/${encodeURIComponent(yearId)}`));
+        yearList = Array.isArray(yearData.data) ? yearData.data : [];
+        cacheSet(cacheKey, yearList, 15 * 60_000);
+      } catch (upErr) {
+        upstreamFailed = true;
+        console.warn("[subjects] Coursatk upstream failed:", upErr && upErr.message);
+        // fallback: catalog from section so UI is not empty
+        yearList = (wantedIds.length ? wantedIds : []).map((sid, i) => ({
+          id: sid,
+          name: `مادة ${sid}`,
+          image_url: null,
+          year_id: yearId,
+          is_published: true,
+          order_index: i + 1
+        }));
+        yearData = {
+          success: true,
+          message: "Success",
+          data: yearList,
+          warning: "تعذر جلب المواد من كورساتك — تحقق من COURSATK_TOKEN أو UPSTREAM_PROXY"
+        };
+      }
     }
     const byId = new Map(yearList.map((s) => [Number(s.id), s]));
-    if (!wantedIds.length) return res.json({ ...yearData, data: yearList });
+    if (!wantedIds.length) return res.json({ ...yearData, data: yearList, source: contentSource() });
 
     async function resolveOne(sid) {
       if (byId.has(sid)) return byId.get(sid);
       const ck = `subj:meta:${sid}`;
       const hit = cacheGet(ck);
       if (hit) return hit;
+      if (upstreamFailed) return { id: sid, name: `مادة ${sid}`, image_url: null, year_id: yearId, is_published: true };
       try {
         const t = await upstreamJson(`/user/subjects/${sid}/teachers`);
         const d = t?.data;
@@ -3756,8 +3884,18 @@ app.get("/api/subjects/:id", requireStudent, async (req, res) => {
       _source: "hossam"
     });
 
-    res.json({ success: true, message: "Success", data: results });
-  } catch (e) { jsonError(res, 502, e.message); }
+    res.json({ success: true, message: "Success", data: results, source: contentSource() });
+  } catch (e) {
+    console.error("[subjects] handler error:", e && e.message);
+    // لا نرجّع 401/403 هنا عشان الفرونت متطردش الطالب من الجلسة بالغلط
+    const msg = String(e && e.message || "تعذر جلب المواد");
+    if (/مطلوب تسجيل|جلسة غير صالحة|انتهت صلاحية الجلسة|الحساب غير موجود/i.test(msg)) {
+      return jsonError(res, 401, msg);
+    }
+    return jsonError(res, 502, msg.includes("Cloudflare") || msg.includes("حاجب")
+      ? "السيرفر محجوب من كورساتك (Cloudflare) — فعّل UPSTREAM_PROXY أو UPSTREAM_RELAY_URL"
+      : "تعذر جلب المواد من المصدر — جرّب تاني أو راجع التوكن");
+  }
 });
 
 app.get("/api/subjects/:id/teachers", requireStudent, async (req, res) => {
@@ -4972,15 +5110,21 @@ async function buildPlaylist(src, masterText, clientHeaders) {
   function toWeaveSegUrl(absUrl, fallbackVideoId) {
     try {
       const u = new URL(absUrl);
-      // احتفظ بروابط floravon/CDN اللي فيها token/expires — متكسرش التوقيع
-      if (/floravon\.(online|shop)$/i.test(u.hostname) || /\.floravon\./i.test(u.hostname)) {
-        return u.href;
-      }
-      if (/b-cdn\.net$/i.test(u.hostname) || /mediadelivery\.net$/i.test(u.hostname)) {
+      // احتفظ بروابط CDN الموقّعة (token/expires) — متكسرش التوقيع
+      // cloud3.cloudfrount.shop + floravon + bunny + أي رابط فيه expires|token
+      if (
+        /floravon\.(online|shop)$/i.test(u.hostname) ||
+        /\.floravon\./i.test(u.hostname) ||
+        /cloudfrount\.shop$/i.test(u.hostname) ||
+        /\.cloudfrount\./i.test(u.hostname) ||
+        /b-cdn\.net$/i.test(u.hostname) ||
+        /mediadelivery\.net$/i.test(u.hostname) ||
+        u.searchParams.has("expires") ||
+        u.searchParams.has("token")
+      ) {
         return u.href;
       }
       if (/stream-weave\.com$/i.test(u.hostname) || u.hostname.endsWith(".stream-weave.com")) {
-        // للإبقاء على sid لو موجود
         return u.href;
       }
       const parts = u.pathname.split("/").filter(Boolean);
@@ -4990,7 +5134,6 @@ async function buildPlaylist(src, masterText, clientHeaders) {
         const quality = parts[vi + 2];
         const fname = (parts[vi + 3] || "").split("?")[0];
         if (vid && quality && fname) {
-          // مرّر عبر stream-weave API مع الـ Bearer بدل token الـ CDN
           return `https://api.stream-weave.com/api/v1/videos/${vid}/stream/${quality}/${fname}`;
         }
       }
@@ -5268,43 +5411,29 @@ async function buildPlaylist(src, masterText, clientHeaders) {
           src.cipherMode = "cbc";
           src.ivMode = "playlist";
           src._keyUnverified = true;
-          src.passThroughEncrypt = true;
+          src.passThroughEncrypt = false; // force server decrypt
           src._lastKeyBuf = Buffer.from(wrapped);
         }
-        // weave v3: دايمًا pass-through لو مفيش تحقق TS صارم — أضمن للتشغيل
-        if (Number(src.keyVersion || 0) >= 3 && !src.passThroughEncrypt) {
-          // حتى لو لقينا key، لو مش متأكدين 100% خلّي الخيار مفتوح
-        }
+        // server-side decrypt forced for all versions
+        // (client no longer needs AES key)
       }
     }
     console.log(`[key] ${src.mode || "weave"} for ${src.videoId} len=${src.plainKey?.length} kv=${src.keyVersion || 0} mode=${src.cipherMode || "cbc"}`);
   }
 
   if (!src.plainKey) throw new Error("فشل تجهيز مفتاح التشفير");
-  // weave-v3: مرّر المقاطع مشفرة + المفتاح للعميل (hls.js) — أضمن من فك السيرفر الغلط
-  if (src.mode === "weave" && Number(src.keyVersion || 0) >= 3) {
-    src.passThroughEncrypt = true;
+  // force server-side decrypt for all weave (including v3) — فك التشفير على السيرفر
+  // so any player can play without client-side AES
+  src.passThroughEncrypt = false;
+  console.log(`[weave] v3 ready segs=${segs.length} key=${src.plainKey?.length || 0} cipher=${src.cipherMode || "cbc"} passThrough=${!!src.passThroughEncrypt} (server decrypt ON)`);
+  // strip any EXT-X-KEY so client receives already-decrypted TS
+  const rebuilt = [];
+  for (const L of out) {
+    if (L.startsWith("#EXT-X-KEY:")) continue;
+    rebuilt.push(L);
   }
-  console.log(`[weave] v3 ready segs=${segs.length} key=${src.plainKey?.length || 0} cipher=${src.cipherMode || "cbc"} passThrough=${!!src.passThroughEncrypt}`);
-  if (src.passThroughEncrypt && src.plainKey) {
-    // playlist للعميل: خليه يفك AES عبر hls.js
-    const keyLine = `#EXT-X-KEY:METHOD=AES-128,URI="/api/hls/${SID_TOKEN}/key"${keyIvAttr ? "," + keyIvAttr : ""}`;
-    // حط KEY بعد الهيدر وقبل أول EXTINF
-    const rebuilt = [];
-    let keyInserted = false;
-    for (const L of out) {
-      if (!keyInserted && L.startsWith("#EXTINF")) {
-        rebuilt.push(keyLine);
-        keyInserted = true;
-      }
-      // لو كان فيه KEY قديم امسحه
-      if (L.startsWith("#EXT-X-KEY:")) continue;
-      rebuilt.push(L);
-    }
-    if (!keyInserted) rebuilt.splice(1, 0, keyLine);
-    out.length = 0;
-    out.push(...rebuilt);
-  }
+  out.length = 0;
+  out.push(...rebuilt);
   src.mediaSeq = mediaSeq; src.segs = segs; src.playlist = out.join("\n");
 }
 
@@ -5637,11 +5766,13 @@ async function buildVideoSource(videoId, clientHeaders) {
                   method: "POST",
                   headers: {
                     Authorization: `Bearer ${wToken}`,
-                    Accept: "application/json, application/vnd.apple.mpegurl, */*",
+                    Accept: "application/octet-stream, application/json, application/vnd.apple.mpegurl, */*",
                     Origin: CONFIG.STREAM_ORIGIN,
                     Referer: CONFIG.STREAM_REFERER,
                     "User-Agent": CONFIG.STREAM_UA,
+                    "X-Requested-With": CONFIG.STREAM_X_REQUESTED_WITH || "com.mycompany.app.soulbrowser",
                     "x-sw-key-version": String(wKv || 3),
+                    "x-sw-key-license": "1",
                     "Content-Length": "0"
                   },
                   body: ""
@@ -8277,8 +8408,10 @@ CONFIG.BOOTSTRAP_ADMIN.passwordHash = scryptHash(CONFIG.BOOTSTRAP_ADMIN.password
 try {
   await loadDecryptionUtils();
 } catch (e) {
-  console.error("[crypto] failed to load DecryptionUtils — continuing without segment decrypt:", e && e.message ? e.message : e);
+  console.error("[crypto] failed to load DecryptionUtils — continuing with fallback decrypt:", e && e.message ? e.message : e);
 }
+// لو فشل التحميل أول مرة، جرّب تاني كل 5 دقايق تلقائيًا (من غير ما ترفع player.stream)
+try { scheduleCryptoRetry(); } catch {}
 try {
   if (CONFIG.THANAWICA_ENABLED) {
     await loadMaintenanceFromFirebase();
