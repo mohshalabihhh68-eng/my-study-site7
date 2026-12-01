@@ -190,7 +190,7 @@ const DATA_DIR = path.join(__dirname, "data");
 const MEDIA_DIR = path.join(DATA_DIR, "media");
 const TEMP_DIR = path.join(DATA_DIR, "temp_files");
 try { fs.mkdirSync(MEDIA_DIR, { recursive: true }); fs.mkdirSync(TEMP_DIR, { recursive: true }); } catch {}
-const APP_VERSION = "v1.9.0-mesari";
+const APP_VERSION = "v1.9.1-coursatk";
 
 process.on("unhandledRejection", (r) => console.error("[unhandledRejection]", (r && r.stack) || r));
 process.on("uncaughtException", (e) => console.error("[uncaughtException]", (e && e.stack) || e));
@@ -626,8 +626,17 @@ const CONFIG = {
   DEFAULT_YEAR_ID: 4,
   STREAM_HOSTS: [
     "api.coursatk.online",
+    "coursatk.online",
     "stream-weave.com",
     "api.stream-weave.com",
+    "player.stream-weave.com",
+    // Coursatk CDN (من الكابشر — segments .woff2 موقّعة)
+    "cloudfrount.shop",
+    "cloud3.cloudfrount.shop",
+    "cloud1.cloudfrount.shop",
+    "cloud2.cloudfrount.shop",
+    "cloud4.cloudfrount.shop",
+    "cloudfront.net",
     "floravon.online",
     "floravon.shop",
     "suo2.floravon.online",
@@ -662,7 +671,8 @@ const CONFIG = {
   STREAM_ORIGIN: "https://coursatk.online",
   STREAM_REFERER: "https://coursatk.online/",
   STREAM_X_REQUESTED_WITH: "com.mycompany.app.soulbrowser",
-  STREAM_UA: "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 Chrome/153.0.0.0 Mobile Safari/537.36",
+  // مطابق لكابشر Android WebView / SoulBrowser
+  STREAM_UA: "Mozilla/5.0 (Linux; Android 16; SM-X216B Build/BP2A.250605.031.A3) AppleWebKit/537.36 (KHTML, like Gecko) Txmxbwtyp/4.0 Chrome/157.0.8103.50 Safari/537.36",
   PLAYER_JS: "https://player.stream-weave.com/assets/player.js?v=3.0.0",
   FIREBASE: (process.env.FIREBASE_URL || "https://plus-f09b5-default-rtdb.firebaseio.com").replace(/\/$/, ""),
   BOOTSTRAP_ADMIN: {
@@ -2045,6 +2055,9 @@ async function streamFetch(session, url, extra = {}, clientHeaders = null) {
     let host = "";
     try { host = new URL(url).hostname.toLowerCase(); } catch {}
     const isFloravon = /floravon\./i.test(host) || /\.floravon\./i.test(host);
+    // Coursatk CDN: cloud*.cloudfrount.shop segments (.woff2) موقّعة بـ expires+token — بدون Bearer
+    const isCloudfrount = /cloudfrount\.shop$/i.test(host) || /\.cloudfrount\.shop$/i.test(host) || /cloudfront\.net$/i.test(host);
+    const isSignedCdn = isFloravon || isCloudfrount;
     const isSw = /stream-weave\.com$/i.test(host) || host.endsWith(".stream-weave.com");
     headers = {
       Accept: "*/*",
@@ -2053,8 +2066,8 @@ async function streamFetch(session, url, extra = {}, clientHeaders = null) {
       Referer: CONFIG.STREAM_REFERER,
       "User-Agent": ch["user-agent"] || CONFIG.STREAM_UA
     };
-    // floravon CDN موقّع بـ token في الـ query — متبعتش Bearer (أحيانًا يبوّظ)
-    if (!isFloravon && session.token) {
+    // CDN موقّع (floravon / cloudfrount) — متبعتش Bearer عشان متبوّظش التوقيع
+    if (!isSignedCdn && session.token) {
       headers.Authorization = `Bearer ${session.token}`;
       headers["X-Requested-With"] = CONFIG.STREAM_X_REQUESTED_WITH;
     }
@@ -2077,8 +2090,8 @@ async function streamFetch(session, url, extra = {}, clientHeaders = null) {
 app.use(rateLimit({ max: 1500, windowMs: 60_000, scope: "global", skip: (req) => req.path.startsWith("/api/stream/") || req.path.startsWith("/api/hls/") || req.path === "/health" }));
 app.use("/api/stream/", rateLimit({ max: 1500, windowMs: 60_000, scope: "stream", keyFn: (req) => "t:" + (getBearer(req) || clientIp(req)) }));
 // حد المقاطع: يمنع سحب المحاضرة كاملة بسرعة من سكربت/منصة تانية
-app.use("/api/hls/", rateLimit({ max: Number(process.env.HLS_RATE_MAX || 2000), windowMs: 60_000, scope: "hls-seg", keyFn: (req) => "t:" + (getBearer(req) || clientIp(req)), message: "طلبات بث كثيرة — هدّي شوية" }));
-app.use("/api/play/", rateLimit({ max: Number(process.env.PLAY_RATE_MAX || 600), windowMs: 60_000, scope: "play-api", keyFn: (req) => "t:" + (getBearer(req) || clientIp(req)), message: "طلبات تشغيل كثيرة" }));
+app.use("/api/hls/", rateLimit({ max: Number(process.env.HLS_RATE_MAX || 420), windowMs: 60_000, scope: "hls-seg", keyFn: (req) => "t:" + (getBearer(req) || clientIp(req)), message: "طلبات بث كثيرة — هدّي شوية" }));
+app.use("/api/play/", rateLimit({ max: Number(process.env.PLAY_RATE_MAX || 30), windowMs: 60_000, scope: "play-api", keyFn: (req) => "t:" + (getBearer(req) || clientIp(req)), message: "طلبات تشغيل كثيرة" }));
 
 app.get("/health", (_req, res) => {
   res.json({
@@ -3466,18 +3479,22 @@ function subjectNameAr(sid) {
 }
 function contentSource() {
   const raw = String(process.env.CONTENT_SOURCE || "").trim().toLowerCase();
-  // explicit override
+  // explicit override (أولوية أعلى)
+  if (raw === "coursatk" || process.env.COURSATK_PRIMARY === "1") return "coursatk";
   if (raw === "thanawica" || process.env.THANAWICA_PRIMARY === "1") return "thanawica";
   if (raw === "mesari" || process.env.MESARI_PRIMARY === "1") return "mesari";
   if (raw === "taleb" || process.env.TALEB_PRIMARY === "1") return "taleb";
-  if (raw === "coursatk") return "coursatk";
-  // auto: ثانويكا أولاً لو مفعّلة
-  if (CONFIG.THANAWICA_ENABLED !== false && process.env.THANAWICA_ENABLED !== "0") {
-    return "thanawica";
-  }
+  // default: كورساتك — الكتالوج + البث من api.coursatk.online / stream-weave
+  // لتفعيل مصدر آخر ضع CONTENT_SOURCE=thanawica|mesari|taleb أو *_PRIMARY=1
+  if (getCoursatkTokenSync()) return "coursatk";
+  // fallback فقط لو مفيش توكن كورساتك
+  if (CONFIG.THANAWICA_ENABLED !== false && process.env.THANAWICA_ENABLED !== "0") return "thanawica";
   if (String(process.env.MESARI_AUTH_TOKEN || "").trim()) return "mesari";
   if (String(process.env.TALEB_DEVICE || "").trim() && String(process.env.TALEB_SESSION || "").trim()) return "taleb";
-  return "thanawica";
+  return "coursatk";
+}
+function useCoursatkAsPrimary() {
+  return contentSource() === "coursatk";
 }
 function useTalebAsPrimary() {
   return contentSource() === "taleb";
@@ -3514,9 +3531,12 @@ async function ensurePrimaryCourseLectures(courseId, teacherName = "") {
 
 
 async function getPrimaryCatalog() {
+  // كورساتك primary → الكتالوج عبر /api/subjects|teachers|chapters|lectures (upstreamJson)
+  if (useCoursatkAsPrimary()) {
+    return { subjects: [], teachers: [], stats: { source: "coursatk" }, source: "coursatk" };
+  }
   if (useMesariAsPrimary()) return getMesariCatalog();
   if (useTalebAsPrimary()) return getTalebCatalog();
-  // still prefer mesari catalog for UI if available
   try {
     if (String(process.env.MESARI_AUTH_TOKEN || "").trim()) return getMesariCatalog();
   } catch {}
@@ -3766,9 +3786,9 @@ app.get("/api/subjects/:id/teachers", requireStudent, async (req, res) => {
     if (useThanawicaAsPrimary() && CONFIG.THANAWICA_ENABLED) {
       let data = maskTreeImages(await thTeachers(req.params.id));
 
-      // فلترة مدرسي العربي حسب الشعبة
+      // فلترة مدرسي العربي حسب الشعبة:
       // أزهر → سعيد الفقي فقط
-      // علمي علوم / رياضة / أدبي → محمد صلاح ورضا الفاروق يظهروا، سعيد الفقي يختفي
+      // باقي الشعب (علمي علوم/رياضة/أدبي/بكالوريا/…) → محمد صلاح + رضا الفاروق فقط (بدون سعيد الفقي)
       try {
         const secInfo = await resolveSection(req.student && req.student.section);
         const sec = (secInfo && secInfo.id) || normalizeSection(req.student && req.student.section) || "";
@@ -3791,23 +3811,21 @@ app.get("/api/subjects/:id/teachers", requireStudent, async (req, res) => {
           console.warn("[teachers] arabic check:", e && e.message);
         }
         if (isArabic) {
-          const arr = Array.isArray(data) ? data : [];
-          const isSaeed = (t) => {
-            const n = String(t.name || "");
-            if (!/سعيد/i.test(n)) return false;
-            return /فقي|فقى|الفي/i.test(n);
-          };
+          const list = Array.isArray(data) ? data : [];
           if (sec === "azhari") {
-            let filtered = arr.filter(isSaeed);
-            if (!filtered.length) filtered = arr.filter((t) => /سعيد/i.test(String(t.name || "")));
-            data = filtered.length ? filtered : data;
+            data = list.filter((t) =>
+              /سعيد\s*الفقي|سعيد\s*الفقى/i.test(String(t.name || ""))
+            );
           } else {
-            // غير الأزهر: سيّب محمد صلاح ورضا، شيّل سعيد الفقي فقط
-            data = arr.filter((t) => !isSaeed(t));
+            // أي شعبة غير الأزهر
+            data = list.filter((t) => {
+              const n = String(t.name || "");
+              return /محمد\s*صلاح/i.test(n) || /رضا\s*الفاروق/i.test(n);
+            });
           }
         }
       } catch (e) {
-        console.warn("[teachers] section arabic filter:", e && e.message);
+        console.warn("[teachers] arabic section filter:", e && e.message);
       }
 
       return res.json({ success: true, message: "Success", data, source: "thanawica" });
@@ -4467,19 +4485,6 @@ app.get("/api/lectures/:id/content", requireStudent, async (req, res) => {
           if (!v.videoId) v.videoId = v.id;
           if (!v.title) v.title = v.name || "فيديو";
           if (!v.type) v.type = "video";
-          // مرّر المدة بكل الأسماء عشان المشغّل يقرأها
-          const dur = Number(v.duration_seconds || v.duration || 0);
-          if (dur > 1) {
-            v.duration = Math.floor(dur);
-            v.duration_seconds = Math.floor(dur);
-          }
-        }
-      }
-      if (raw && raw.data && Array.isArray(raw.data.files)) {
-        for (const f of raw.data.files) {
-          if (!f.title) f.title = f.name || "ملف";
-          if (!f.name) f.name = f.title;
-          if (!f.type) f.type = "pdf";
         }
       }
       return res.json(maskTreeImages(raw));
@@ -4972,8 +4977,11 @@ async function buildPlaylist(src, masterText, clientHeaders) {
   function toWeaveSegUrl(absUrl, fallbackVideoId) {
     try {
       const u = new URL(absUrl);
-      // احتفظ بروابط floravon/CDN اللي فيها token/expires — متكسرش التوقيع
+      // احتفظ بروابط floravon / cloudfrount CDN اللي فيها token/expires — متكسرش التوقيع
       if (/floravon\.(online|shop)$/i.test(u.hostname) || /\.floravon\./i.test(u.hostname)) {
+        return u.href;
+      }
+      if (/cloudfrount\.shop$/i.test(u.hostname) || /\.cloudfrount\.shop$/i.test(u.hostname) || /cloudfront\.net$/i.test(u.hostname)) {
         return u.href;
       }
       if (/b-cdn\.net$/i.test(u.hostname) || /mediadelivery\.net$/i.test(u.hostname)) {
@@ -5637,11 +5645,13 @@ async function buildVideoSource(videoId, clientHeaders) {
                   method: "POST",
                   headers: {
                     Authorization: `Bearer ${wToken}`,
-                    Accept: "application/json, application/vnd.apple.mpegurl, */*",
+                    Accept: "application/octet-stream, application/json, application/vnd.apple.mpegurl, */*",
                     Origin: CONFIG.STREAM_ORIGIN,
                     Referer: CONFIG.STREAM_REFERER,
                     "User-Agent": CONFIG.STREAM_UA,
+                    "X-Requested-With": CONFIG.STREAM_X_REQUESTED_WITH || "com.mycompany.app.soulbrowser",
                     "x-sw-key-version": String(wKv || 3),
+                    "x-sw-key-license": "1",
                     "Content-Length": "0"
                   },
                   body: ""
@@ -5740,10 +5750,19 @@ async function buildVideoSource(videoId, clientHeaders) {
     throw lastWeaveErr || new Error("weave failed");
   }
 
-  // ترتيب المحاولة: لو مفيش stream-weave في المنصات نتخطاه (يقلل 426 الفارغة)
+  // ترتيب المحاولة: كورساتك primary → Stream-Weave أولاً (AES-128 + key-ticket)
   const hasWeave = platformNames.some((n) => n.includes("weave") || n.includes("stream-weave"));
-  const order = preferCdn || !hasWeave ? ["cdn", "weave"] : ["weave", "cdn"];
-  if (!hasWeave) console.log(`[play] video ${videoId} platforms=${platformNames.join(",")||"?"} → prefer CDN`);
+  const forceWeave = typeof useCoursatkAsPrimary === "function" && useCoursatkAsPrimary();
+  let order;
+  if (forceWeave) {
+    order = hasWeave || platformNames.length === 0 ? ["weave", "cdn"] : ["weave", "cdn"];
+    console.log(`[play] video ${videoId} coursatk-primary → prefer Stream-Weave platforms=${platformNames.join(",") || "?"}`);
+  } else if (preferCdn || !hasWeave) {
+    order = ["cdn", "weave"];
+    if (!hasWeave) console.log(`[play] video ${videoId} platforms=${platformNames.join(",") || "?"} → prefer CDN`);
+  } else {
+    order = ["weave", "cdn"];
+  }
   for (const which of order) {
     try {
       const got = which === "cdn" ? await tryCdn() : await tryWeave();
@@ -5753,6 +5772,8 @@ async function buildVideoSource(videoId, clientHeaders) {
       const allowedHosts = new Set(CONFIG.STREAM_HOSTS);
       try { allowedHosts.add(new URL(streamUrl).hostname); } catch {}
       allowedHosts.add("floravon.shop");
+      allowedHosts.add("cloudfrount.shop");
+      allowedHosts.add("cloud3.cloudfrount.shop");
       allowedHosts.add("floravon.online");
       allowedHosts.add("suo2.floravon.online");
       allowedHosts.add("api.stream-weave.com");
@@ -7618,18 +7639,21 @@ app.get("/api/cdn", async function (req, res) {
       var th = new URL(target).hostname.toLowerCase();
       var hostOk =
         CONFIG.STREAM_HOSTS.some(function (h) { return th === h || th.endsWith("." + h); }) ||
-        /vidmoly\.|vmpx\.online|vmeas\.cloud|staticmoly\.me|bunny|b-cdn|mediadelivery|mesari|coursatk|stream-weave|floravon|talep|youtube|googlevideo/i.test(th);
+        /vidmoly\.|vmpx\.online|vmeas\.cloud|staticmoly\.me|bunny|b-cdn|mediadelivery|mesari|coursatk|stream-weave|floravon|cloudfrount|cloudfront|talep|youtube|googlevideo/i.test(th);
       if (!hostOk) return res.status(403).send("host not allowed");
     } catch (e) { return res.status(400).send("bad url"); }
 
     var hdrs = {
-      Origin: "https://vidmoly.biz",
-      Referer: "https://vidmoly.biz/",
+      Origin: "https://coursatk.online",
+      Referer: "https://coursatk.online/",
       Accept: "*/*",
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+      "User-Agent": CONFIG.STREAM_UA || "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     };
-    // better referer for mesari/vidmoly
-    if (/mesari|coursatk/i.test(target)) {
+    // referer حسب المصدر
+    if (/cloudfrount|cloudfront|stream-weave|coursatk|floravon/i.test(target)) {
+      hdrs.Origin = "https://coursatk.online";
+      hdrs.Referer = "https://coursatk.online/";
+    } else if (/mesari/i.test(target)) {
       hdrs.Origin = "https://mesari.online";
       hdrs.Referer = "https://mesari.online/";
     } else if (/vidmoly|vmpx|vmeas|staticmoly/i.test(target)) {
@@ -7770,6 +7794,9 @@ app.post("/api/video/:id/play", async function (req, res) {
 /** كتالوج المدرسين — مسار عام جديد + alias قديم للتوافق */
 async function handleCatalogTeachers(req, res) {
   try {
+    if (useCoursatkAsPrimary()) {
+      return jsonError(res, 400, "استخدم /api/subjects/:yearId ثم /api/subjects/:id/teachers — المصدر كورساتك");
+    }
     let teachers;
     if (useMesariAsPrimary()) teachers = await getMesariTeachers();
     else teachers = await getTalebTeachers();
@@ -7800,6 +7827,9 @@ app.get("/api/taleb/playlist/:partId", requireStudent, handleCatalogPlaylist); /
 /** تشغيل بمعرّف الجزء — بدون إرجاع videoId الخام للعميل */
 async function handleCatalogPlay(req, res) {
   try {
+    if (useCoursatkAsPrimary()) {
+      return jsonError(res, 400, "المصدر كورساتك — استخدم videoId الرقمي عبر POST /api/play/:videoId (stream-weave)");
+    }
     const partId = String(req.params.partId || "").trim();
     if (!/^[0-9a-f-]{36}$/i.test(partId)) return jsonError(res, 400, "معرّف غير صالح");
 
@@ -8327,11 +8357,14 @@ if (!isVercel) {
   const server = app.listen(PORT, HOST, () => {
     console.log(`[API ${APP_VERSION}] ${HOST}:${PORT} Thanawya World · segment-decrypt ON · segment-cache ${Math.round(SEG_CACHE_MAX / 1048576)}MB`);
     console.log(`[API] bootstrap admin ready (${CONFIG.BOOTSTRAP_ADMIN.username})`);
-    // تسخين الكتالوج في الخلفية (مساري أولاً لو متاح)
+    // تسخين الكتالوج — كورساتك primary
     try {
-      if (useThanawicaAsPrimary()) {
+      const src = contentSource();
+      console.log("[API] primary source =", src);
+      if (src === "coursatk") {
+        console.log("[API] coursatk primary — subjects/teachers/lectures via api.coursatk.online + stream-weave decrypt");
+      } else if (useThanawicaAsPrimary()) {
         console.log("[API] primary source = thanawica — catalog on-demand");
-        // warm year subjects
         thSubjectsForYear(CONFIG.DEFAULT_YEAR_ID || 27)
           .then((list) => console.log("[thanawica] warm subjects", (list || []).length))
           .catch((e) => console.warn("[thanawica] warm skip", e.message));
