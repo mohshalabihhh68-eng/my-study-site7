@@ -196,7 +196,7 @@ const DATA_DIR = path.join(__dirname, "data");
 const MEDIA_DIR = path.join(DATA_DIR, "media");
 const TEMP_DIR = path.join(DATA_DIR, "temp_files");
 try { fs.mkdirSync(MEDIA_DIR, { recursive: true }); fs.mkdirSync(TEMP_DIR, { recursive: true }); } catch {}
-const APP_VERSION = "v1.9.3-auto-player-js";
+const APP_VERSION = "v1.9.4-lid-fix";
 
 process.on("unhandledRejection", (r) => console.error("[unhandledRejection]", (r && r.stack) || r));
 process.on("uncaughtException", (e) => console.error("[uncaughtException]", (e && e.stack) || e));
@@ -4589,7 +4589,47 @@ app.get("/api/lectures/:id/grouped-content", requireStudent, async (req, res) =>
         source: hit.source || contentSource()
       });
     }
-    return jsonError(res, 404, "غير متاح");
+    // Coursatk / default: upstream content → group as "الشرح"
+    try {
+      const up = await upstreamJson(`/user/lectures/${encodeURIComponent(rawId)}/content`);
+      const d = (up && up.data) || {};
+      const videos = Array.isArray(d.videos) ? d.videos : [];
+      for (const v of videos) {
+        if (!v.video_id && v.id != null) v.video_id = v.id;
+        if (!v.id && v.video_id != null) v.id = v.video_id;
+        if (!v.title) v.title = v.name || "فيديو";
+        if (!v.name) v.name = v.title;
+        v.type = v.type || "video";
+        v.group = v.group || "الشرح";
+      }
+      const files = Array.isArray(d.files) ? d.files : (Array.isArray(d.pdfs) ? d.pdfs : []);
+      const groups = [];
+      if (videos.length) groups.push({ name: "الشرح", title: "الشرح", items: videos });
+      if (files.length) {
+        groups.push({
+          name: "الملفات",
+          title: "الملفات",
+          items: files.map((f) => ({
+            id: f.id,
+            title: f.name || f.title || "ملف",
+            name: f.name || f.title || "ملف",
+            type: "file",
+            kind: "file",
+            url: f.url,
+            download_url: f.download_url || f.url
+          }))
+        });
+      }
+      return res.json({
+        success: true,
+        message: "Success",
+        data: { id: d.id || rawId, name: d.name || d.title || "محاضرة", groups, videos, files },
+        source: "coursatk"
+      });
+    } catch (upErr) {
+      console.warn("[grouped-content] coursatk fail:", upErr && upErr.message);
+      return jsonError(res, 502, upErr.message || "تعذر تحميل المحاضرة");
+    }
   } catch (e) { jsonError(res, 502, e.message); }
 });
 
@@ -4821,6 +4861,8 @@ app.get("/api/lectures/:id/content", requireStudent, async (req, res) => {
       });
     }
 
+    // Hossam / Bunny lectures (numeric ids >= HOSSAM_LECTURE_BASE)
+    const lid = Number(rawId);
     if (Number.isFinite(lid) && lid >= HOSSAM_LECTURE_BASE) {
       const lessonId = lid - HOSSAM_LECTURE_BASE;
       let found = null; let courseName = "";
@@ -4837,15 +4879,22 @@ app.get("/api/lectures/:id/content", requireStudent, async (req, res) => {
         data: {
           lecture_id: lid,
           lecture_name: found.title || (`درس ${lessonId}`),
-          videos: found.videoId ? [{ id: found.videoId, title: found.title || found.videoId, duration: 0, _source: "hossam" }] : [],
+          videos: found.videoId ? [{
+            id: found.videoId,
+            video_id: found.videoId,
+            title: found.title || found.videoId,
+            name: found.title || found.videoId,
+            duration: 0,
+            type: "video",
+            _source: "hossam"
+          }] : [],
           pdfs: [],
           exams: []
         }
       });
     }
-    if (CONFIG.THANAWICA_ENABLED && isThId(req.params.id) && studentAllowsThanawica(req.student)) {
-      const raw = await thLectureContent(req.params.id);
-      // ensure videos carry video_id for frontend isPlayableVideo
+    if (CONFIG.THANAWICA_ENABLED && isThId(rawId) && studentAllowsThanawica(req.student)) {
+      const raw = await thLectureContent(rawId);
       if (raw && raw.data && Array.isArray(raw.data.videos)) {
         for (const v of raw.data.videos) {
           if (!v.video_id) v.video_id = v.id;
@@ -4854,8 +4903,26 @@ app.get("/api/lectures/:id/content", requireStudent, async (req, res) => {
       }
       return res.json(maskTreeImages(raw));
     }
-    res.json(await upstreamJson(`/user/lectures/${encodeURIComponent(req.params.id)}/content`));
-  } catch (e) { jsonError(res, 502, e.message); }
+    // Coursatk default
+    const up = await upstreamJson(`/user/lectures/${encodeURIComponent(rawId)}/content`);
+    // normalize video fields for frontend player
+    try {
+      const d = up && up.data;
+      if (d && Array.isArray(d.videos)) {
+        for (const v of d.videos) {
+          if (!v.video_id && v.id != null) v.video_id = v.id;
+          if (!v.id && v.video_id != null) v.id = v.video_id;
+          if (!v.title) v.title = v.name || "فيديو";
+          if (!v.name) v.name = v.title || "فيديو";
+          if (!v.type) v.type = "video";
+        }
+      }
+    } catch {}
+    return res.json(up);
+  } catch (e) {
+    console.error("[lectures/content]", e && e.message);
+    jsonError(res, 502, e.message || "تعذر تحميل المحاضرة");
+  }
 });
 
 
