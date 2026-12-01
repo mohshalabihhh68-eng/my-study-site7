@@ -1,6 +1,6 @@
 /**
  * Thanawya World API — Protected Backend
- * VERSION v1.9.6-weave-play-fix
+ * VERSION v1.9.7-cf502-detect
  * - primary source = Coursatk (when token present)
  * - full stream-weave v3: key-ticket + key_seed + server-side AES-128 decrypt
  * - FIX: preserve signed CDN URLs (cloud3.cloudfrount.shop / expires+token)
@@ -11,7 +11,7 @@
 import express from "express";
 import cors from "cors";
 import compression from "compression";
-import crypto from "node:crypto";
+import crypto from "node:crypto";;
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 
 let ProxyAgent = null;
 let undiciFetch = null;
-let undiciAgent = null;
+let undiciAgent = null
 try {
   const undici = await import("undici");
   ProxyAgent = undici.ProxyAgent;
@@ -196,7 +196,7 @@ const DATA_DIR = path.join(__dirname, "data");
 const MEDIA_DIR = path.join(DATA_DIR, "media");
 const TEMP_DIR = path.join(DATA_DIR, "temp_files");
 try { fs.mkdirSync(MEDIA_DIR, { recursive: true }); fs.mkdirSync(TEMP_DIR, { recursive: true }); } catch {}
-const APP_VERSION = "v1.9.6-weave-play-fix";
+const APP_VERSION = "v1.9.7-cf502-detect";
 
 process.on("unhandledRejection", (r) => console.error("[unhandledRejection]", (r && r.stack) || r));
 process.on("uncaughtException", (e) => console.error("[uncaughtException]", (e && e.stack) || e));
@@ -349,9 +349,21 @@ const UA_PROFILES = [
 ];
 
 function isCloudflareBlock(status, text) {
-  if (status !== 403 && status !== 503) return false;
-  const s = String(text || "").slice(0, 800).toLowerCase();
-  return s.includes("cloudflare") || s.includes("cf-ray") || s.includes("attention required") || s.includes("sorry, you have been blocked") || s.includes("cf-browser-verification");
+  const s = String(text || "").slice(0, 1200).toLowerCase();
+  // 403/503 challenge pages + 502 Bad Gateway من Cloudflare على stream-weave/play
+  if (status === 403 || status === 503) {
+    return s.includes("cloudflare") || s.includes("cf-ray") || s.includes("attention required") || s.includes("sorry, you have been blocked") || s.includes("cf-browser-verification");
+  }
+  if (status === 502 || status === 504) {
+    return (
+      s.includes("cloudflare") ||
+      s.includes("cf-ray") ||
+      s.includes("developers.cloudflare.com") ||
+      s.includes("error 502: bad gateway") ||
+      s.includes("bad gateway")
+    );
+  }
+  return false;
 }
 
 async function rawFetch(url, opts = {}, timeout = 15_000) {
@@ -397,7 +409,7 @@ async function relayFetch(url, opts = {}, timeout = 15_000) {
   return relayRes;
 }
 
-const UPSTREAM_FETCH_RETRIES = Number(process.env.UPSTREAM_FETCH_RETRIES || 7);
+const UPSTREAM_FETCH_RETRIES = Number(process.env.UPSTREAM_FETCH_RETRIES || 3);
 async function fetchT(url, opts = {}, { timeout = 15_000, retries = 0, retryOn = [429, 502, 503, 504, 408, 500] } = {}) {
   let lastErr;
   const tryRelay = Boolean(UPSTREAM_RELAY_URL);
@@ -5725,7 +5737,7 @@ function clientFetchPayload(videoId, upstreamTok) {
     type: "client_fetch",
     videoId: String(videoId),
     reason: "upstream_blocked",
-    message: "السيرفر محجوب من كورساتك/Cloudflare — المشغّل هيجيب جلسة البث من جهازك",
+    message: "Cloudflare بيرجع 502 على stream-weave من IP السيرفر — لازم UPSTREAM_PROXY أو UPSTREAM_RELAY_URL",
     // 1) من المتصفح: POST play على كورساتك
     playUrl: `${CONFIG.COURSATK_API}/video/${encodeURIComponent(videoId)}/stream-weave/play`,
     // 2) CDN fallback (لو الفيديو عليه CDN)
@@ -5974,6 +5986,11 @@ async function buildVideoSource(videoId, clientHeaders) {
       } catch (e) {
         lastWeaveErr = e;
         console.warn(`[weave] play attempt ${attempt}/${UPSTREAM_FETCH_RETRIES}:`, e.message);
+        // Cloudflare 502: إعادة المحاولة بلا فايدة
+        if (/cloudflare|حاجب|bad gateway|502/i.test(String(e.message || ""))) {
+          lastWeaveErr = e;
+          break;
+        }
         if (attempt < UPSTREAM_FETCH_RETRIES) await delay(250 * attempt + Math.random() * 200);
       }
     }
