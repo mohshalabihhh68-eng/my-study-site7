@@ -1,6 +1,6 @@
 /**
  * Thanawya World API — Protected Backend
- * VERSION v1.9.5-play-passthrough
+ * VERSION v1.9.6-weave-play-fix
  * - primary source = Coursatk (when token present)
  * - full stream-weave v3: key-ticket + key_seed + server-side AES-128 decrypt
  * - FIX: preserve signed CDN URLs (cloud3.cloudfrount.shop / expires+token)
@@ -196,7 +196,7 @@ const DATA_DIR = path.join(__dirname, "data");
 const MEDIA_DIR = path.join(DATA_DIR, "media");
 const TEMP_DIR = path.join(DATA_DIR, "temp_files");
 try { fs.mkdirSync(MEDIA_DIR, { recursive: true }); fs.mkdirSync(TEMP_DIR, { recursive: true }); } catch {}
-const APP_VERSION = "v1.9.5-play-passthrough";
+const APP_VERSION = "v1.9.6-weave-play-fix";
 
 process.on("unhandledRejection", (r) => console.error("[unhandledRejection]", (r && r.stack) || r));
 process.on("uncaughtException", (e) => console.error("[uncaughtException]", (e && e.stack) || e));
@@ -2047,9 +2047,11 @@ async function upstreamJsonRaw(apiPath, options = {}) {
       }
       if (!r.ok) {
         const msg = data?.error || data?.message || `Upstream HTTP ${r.status}`;
+        console.warn(`[upstream] ${apiPath} status=${r.status} msg=${String(msg).slice(0, 120)} body=${String(text).slice(0, 180).replace(/\n/g, " ")}`);
         if (/اشتراك|انته|expired|token/i.test(String(msg))) throw new Error(msg);
         lastErr = new Error(msg);
-        if (r.status === 403 && p < UA_PROFILES.length - 1) continue;
+        // جرّب بروفايل UA تاني على 401/403/502
+        if ((r.status === 403 || r.status === 401 || r.status === 502) && p < UA_PROFILES.length - 1) continue;
         throw lastErr;
       }
       return data;
@@ -5723,17 +5725,24 @@ function clientFetchPayload(videoId, upstreamTok) {
     type: "client_fetch",
     videoId: String(videoId),
     reason: "upstream_blocked",
-    message: "سيرفر الاستضافة محظور من Cloudflare/كورساتك — المشغّل هيجلب القائمة من جهازك",
+    message: "السيرفر محجوب من كورساتك/Cloudflare — المشغّل هيجيب جلسة البث من جهازك",
+    // 1) من المتصفح: POST play على كورساتك
+    playUrl: `${CONFIG.COURSATK_API}/video/${encodeURIComponent(videoId)}/stream-weave/play`,
+    // 2) CDN fallback (لو الفيديو عليه CDN)
     playlistUrl: `${CONFIG.COURSATK_API}/video/stream/${encodeURIComponent(videoId)}/playlist.m3u8`,
     headers: {
       Authorization: `Bearer ${upstreamTok}`,
-      Accept: "application/vnd.apple.mpegurl, application/x-mpegURL, */*",
+      Accept: "application/json, application/vnd.apple.mpegurl, application/x-mpegURL, */*",
+      "Content-Type": "application/json",
       Origin: CONFIG.STREAM_ORIGIN,
       Referer: CONFIG.STREAM_REFERER,
       "User-Agent": CONFIG.STREAM_UA,
       "X-Requested-With": CONFIG.STREAM_X_REQUESTED_WITH || "com.mycompany.app.soulbrowser"
     },
-    hydratePath: `/api/play/${encodeURIComponent(videoId)}/hydrate`
+    hydratePath: `/api/play/${encodeURIComponent(videoId)}/hydrate`,
+    // تعليمات للفرونت
+    mode: "weave_client",
+    steps: ["play", "master", "media", "key", "hydrate"]
   };
 }
 
@@ -5833,7 +5842,16 @@ async function buildVideoSource(videoId, clientHeaders) {
     let lastWeaveErr = null;
     for (let attempt = 1; attempt <= UPSTREAM_FETCH_RETRIES; attempt++) {
       try {
-        const data = await upstreamJson(`/video/${encodeURIComponent(videoId)}/stream-weave/play`, { method: "POST", headers: { Accept: "application/json" } });
+        const data = await upstreamJson(`/video/${encodeURIComponent(videoId)}/stream-weave/play`, {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "Content-Length": "0",
+            "X-Requested-With": CONFIG.STREAM_X_REQUESTED_WITH || "com.mycompany.app.soulbrowser"
+          },
+          body: ""
+        });
         if (!data?.success || !data?.data?.token || !data?.data?.stream_url) throw new Error("Weave response ناقص");
         const wToken = data.data.token;
         const wUrl = data.data.stream_url;
