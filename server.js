@@ -1,6 +1,6 @@
 /**
  * Thanawya World API — Protected Backend
- * VERSION v1.9.3-auto-player-js
+ * VERSION v1.9.5-play-passthrough
  * - primary source = Coursatk (when token present)
  * - full stream-weave v3: key-ticket + key_seed + server-side AES-128 decrypt
  * - FIX: preserve signed CDN URLs (cloud3.cloudfrount.shop / expires+token)
@@ -196,7 +196,7 @@ const DATA_DIR = path.join(__dirname, "data");
 const MEDIA_DIR = path.join(DATA_DIR, "media");
 const TEMP_DIR = path.join(DATA_DIR, "temp_files");
 try { fs.mkdirSync(MEDIA_DIR, { recursive: true }); fs.mkdirSync(TEMP_DIR, { recursive: true }); } catch {}
-const APP_VERSION = "v1.9.4-lid-fix";
+const APP_VERSION = "v1.9.5-play-passthrough";
 
 process.on("unhandledRejection", (r) => console.error("[unhandledRejection]", (r && r.stack) || r));
 process.on("uncaughtException", (e) => console.error("[uncaughtException]", (e && e.stack) || e));
@@ -5387,11 +5387,13 @@ async function buildPlaylist(src, masterText, clientHeaders) {
         src.plainKey = resolved.key;
         src.cipherMode = resolved.mode || "cbc";
         src.ivMode = resolved.ivMode || "playlist";
+        src._keyUnverified = false;
         console.log(`[weave-v3] cipherMode=${src.cipherMode} ivMode=${src.ivMode} tag=${resolved.tag || "?"}`);
       } else if (resolved && Buffer.isBuffer(resolved)) {
         src.plainKey = resolved;
         src.cipherMode = "cbc";
         src.ivMode = "playlist";
+        src._keyUnverified = false;
       } else {
         // kv>=3: مفيش قبول raw key.bin من غير تحقق TS — بيسبب bad decrypt
         // جرّب decryptPlaybackKey من player.js بصيغ متعددة
@@ -5438,6 +5440,7 @@ async function buildPlaylist(src, masterText, clientHeaders) {
           src.plainKey = got;
           src.cipherMode = src.cipherMode || "cbc";
           src.ivMode = "playlist";
+          src._keyUnverified = false;
         } else {
           // soft fallback: pass-through كامل → hls.js يفك على المتصفح
           console.warn("[weave-v3] plainKey not validated — pass-through encrypt (client hls.js decrypt)");
@@ -5478,29 +5481,50 @@ async function buildPlaylist(src, masterText, clientHeaders) {
           src.cipherMode = "cbc";
           src.ivMode = "playlist";
           src._keyUnverified = true;
-          src.passThroughEncrypt = false; // force server decrypt
+          src.passThroughEncrypt = true; // مفتاح غير متحقق → العميل يفك
           src._lastKeyBuf = Buffer.from(wrapped);
         }
-        // server-side decrypt forced for all versions
-        // (client no longer needs AES key)
       }
     }
-    console.log(`[key] ${src.mode || "weave"} for ${src.videoId} len=${src.plainKey?.length} kv=${src.keyVersion || 0} mode=${src.cipherMode || "cbc"}`);
+    console.log(`[key] ${src.mode || "weave"} for ${src.videoId} len=${src.plainKey?.length} kv=${src.keyVersion || 0} mode=${src.cipherMode || "cbc"} unverified=${!!src._keyUnverified}`);
   }
 
   if (!src.plainKey) throw new Error("فشل تجهيز مفتاح التشفير");
-  // force server-side decrypt for all weave (including v3) — فك التشفير على السيرفر
-  // so any player can play without client-side AES
-  src.passThroughEncrypt = false;
-  console.log(`[weave] v3 ready segs=${segs.length} key=${src.plainKey?.length || 0} cipher=${src.cipherMode || "cbc"} passThrough=${!!src.passThroughEncrypt} (server decrypt ON)`);
-  // strip any EXT-X-KEY so client receives already-decrypted TS
-  const rebuilt = [];
-  for (const L of out) {
-    if (L.startsWith("#EXT-X-KEY:")) continue;
-    rebuilt.push(L);
+
+  // مفتاح متحقق (عينة TS OK) → فك على السيرفر
+  // غير متحقق → pass-through + EXT-X-KEY للعميل (hls.js)
+  if (src._keyUnverified) {
+    src.passThroughEncrypt = true;
+  } else {
+    src.passThroughEncrypt = false;
   }
-  out.length = 0;
-  out.push(...rebuilt);
+
+  console.log(`[weave] ready segs=${segs.length} key=${src.plainKey?.length || 0} cipher=${src.cipherMode || "cbc"} passThrough=${!!src.passThroughEncrypt}`);
+
+  if (src.passThroughEncrypt && src.plainKey) {
+    const keyLine = `#EXT-X-KEY:METHOD=AES-128,URI="/api/hls/${SID_TOKEN}/key"${keyIvAttr ? "," + keyIvAttr : ""}`;
+    const rebuilt = [];
+    let keyInserted = false;
+    for (const L of out) {
+      if (!keyInserted && L.startsWith("#EXTINF")) {
+        rebuilt.push(keyLine);
+        keyInserted = true;
+      }
+      if (L.startsWith("#EXT-X-KEY:")) continue;
+      rebuilt.push(L);
+    }
+    if (!keyInserted) rebuilt.splice(1, 0, keyLine);
+    out.length = 0;
+    out.push(...rebuilt);
+  } else {
+    const rebuilt = [];
+    for (const L of out) {
+      if (L.startsWith("#EXT-X-KEY:")) continue;
+      rebuilt.push(L);
+    }
+    out.length = 0;
+    out.push(...rebuilt);
+  }
   src.mediaSeq = mediaSeq; src.segs = segs; src.playlist = out.join("\n");
 }
 
