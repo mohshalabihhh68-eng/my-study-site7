@@ -1,10 +1,6 @@
 /**
  * Thanawya World API — Protected Backend
- * VERSION v1.9.1-coursatk-full-decrypt
- * - primary source = Coursatk (when token present)
- * - full stream-weave v3: key-ticket + key_seed + server-side AES-128 decrypt
- * - CDN hosts: cloud3.cloudfrount.shop + floravon + legacy
- * - segments delivered already decrypted (no client AES needed)
+ * VERSION v1.8.4 — multi-source stream + credential hardening + anti-bulk-download
  */
 import express from "express";
 import cors from "cors";
@@ -194,7 +190,7 @@ const DATA_DIR = path.join(__dirname, "data");
 const MEDIA_DIR = path.join(DATA_DIR, "media");
 const TEMP_DIR = path.join(DATA_DIR, "temp_files");
 try { fs.mkdirSync(MEDIA_DIR, { recursive: true }); fs.mkdirSync(TEMP_DIR, { recursive: true }); } catch {}
-const APP_VERSION = "v1.9.1-coursatk-full-decrypt";
+const APP_VERSION = "v1.9.0-mesari";
 
 process.on("unhandledRejection", (r) => console.error("[unhandledRejection]", (r && r.stack) || r));
 process.on("uncaughtException", (e) => console.error("[uncaughtException]", (e && e.stack) || e));
@@ -315,13 +311,6 @@ if (UPSTREAM_PROXY && ProxyAgent) {
 if (UPSTREAM_RELAY_URL) console.log("[API] UPSTREAM_RELAY_URL:", UPSTREAM_RELAY_URL);
 
 const UA_PROFILES = [
-  {
-    "User-Agent": "Mozilla/5.0 (Linux; Android 16; SM-X216B Build/BP2A.250605.031.A3) AppleWebKit/537.36 (KHTML, like Gecko) Txmxbwtyp/4.0 Chrome/157.0.8103.50 Safari/537.36",
-    "X-Requested-With": "com.mycompany.app.soulbrowser",
-    Origin: "https://coursatk.online",
-    Referer: "https://coursatk.online/",
-    Accept: "*/*"
-  },
   {
     "User-Agent": "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Mobile Safari/537.36",
     "X-Requested-With": "com.mycompany.app.soulbrowser",
@@ -643,8 +632,6 @@ const CONFIG = {
     "floravon.shop",
     "suo2.floravon.online",
     "c-cdn.online",
-    "cloud3.cloudfrount.shop",
-    "cloudfrount.shop",
     "thanawica.com",
     "www.thanawica.com",
     "b-cdn.net",
@@ -675,7 +662,7 @@ const CONFIG = {
   STREAM_ORIGIN: "https://coursatk.online",
   STREAM_REFERER: "https://coursatk.online/",
   STREAM_X_REQUESTED_WITH: "com.mycompany.app.soulbrowser",
-  STREAM_UA: "Mozilla/5.0 (Linux; Android 16; SM-X216B Build/BP2A.250605.031.A3) AppleWebKit/537.36 (KHTML, like Gecko) Txmxbwtyp/4.0 Chrome/157.0.8103.50 Safari/537.36",
+  STREAM_UA: "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 Chrome/153.0.0.0 Mobile Safari/537.36",
   PLAYER_JS: "https://player.stream-weave.com/assets/player.js?v=3.0.0",
   FIREBASE: (process.env.FIREBASE_URL || "https://plus-f09b5-default-rtdb.firebaseio.com").replace(/\/$/, ""),
   BOOTSTRAP_ADMIN: {
@@ -3483,16 +3470,14 @@ function contentSource() {
   if (raw === "thanawica" || process.env.THANAWICA_PRIMARY === "1") return "thanawica";
   if (raw === "mesari" || process.env.MESARI_PRIMARY === "1") return "mesari";
   if (raw === "taleb" || process.env.TALEB_PRIMARY === "1") return "taleb";
-  if (raw === "coursatk" || process.env.COURSATK_PRIMARY === "1") return "coursatk";
-  // default = Coursatk (المصدر الأصلي) — كل حاجة من كورساتك
-  if (getCoursatkTokenSync()) return "coursatk";
-  // fallbacks
+  if (raw === "coursatk") return "coursatk";
+  // auto: ثانويكا أولاً لو مفعّلة
   if (CONFIG.THANAWICA_ENABLED !== false && process.env.THANAWICA_ENABLED !== "0") {
     return "thanawica";
   }
   if (String(process.env.MESARI_AUTH_TOKEN || "").trim()) return "mesari";
   if (String(process.env.TALEB_DEVICE || "").trim() && String(process.env.TALEB_SESSION || "").trim()) return "taleb";
-  return "coursatk";
+  return "thanawica";
 }
 function useTalebAsPrimary() {
   return contentSource() === "taleb";
@@ -5283,29 +5268,43 @@ async function buildPlaylist(src, masterText, clientHeaders) {
           src.cipherMode = "cbc";
           src.ivMode = "playlist";
           src._keyUnverified = true;
-          src.passThroughEncrypt = false; // force server decrypt
+          src.passThroughEncrypt = true;
           src._lastKeyBuf = Buffer.from(wrapped);
         }
-        // server-side decrypt forced for all versions
-        // (client no longer needs AES key)
+        // weave v3: دايمًا pass-through لو مفيش تحقق TS صارم — أضمن للتشغيل
+        if (Number(src.keyVersion || 0) >= 3 && !src.passThroughEncrypt) {
+          // حتى لو لقينا key، لو مش متأكدين 100% خلّي الخيار مفتوح
+        }
       }
     }
     console.log(`[key] ${src.mode || "weave"} for ${src.videoId} len=${src.plainKey?.length} kv=${src.keyVersion || 0} mode=${src.cipherMode || "cbc"}`);
   }
 
   if (!src.plainKey) throw new Error("فشل تجهيز مفتاح التشفير");
-  // force server-side decrypt for all weave (including v3) — فك التشفير على السيرفر
-  // so any player can play without client-side AES
-  src.passThroughEncrypt = false;
-  console.log(`[weave] v3 ready segs=${segs.length} key=${src.plainKey?.length || 0} cipher=${src.cipherMode || "cbc"} passThrough=${!!src.passThroughEncrypt} (server decrypt ON)`);
-  // strip any EXT-X-KEY so client receives already-decrypted TS
-  const rebuilt = [];
-  for (const L of out) {
-    if (L.startsWith("#EXT-X-KEY:")) continue;
-    rebuilt.push(L);
+  // weave-v3: مرّر المقاطع مشفرة + المفتاح للعميل (hls.js) — أضمن من فك السيرفر الغلط
+  if (src.mode === "weave" && Number(src.keyVersion || 0) >= 3) {
+    src.passThroughEncrypt = true;
   }
-  out.length = 0;
-  out.push(...rebuilt);
+  console.log(`[weave] v3 ready segs=${segs.length} key=${src.plainKey?.length || 0} cipher=${src.cipherMode || "cbc"} passThrough=${!!src.passThroughEncrypt}`);
+  if (src.passThroughEncrypt && src.plainKey) {
+    // playlist للعميل: خليه يفك AES عبر hls.js
+    const keyLine = `#EXT-X-KEY:METHOD=AES-128,URI="/api/hls/${SID_TOKEN}/key"${keyIvAttr ? "," + keyIvAttr : ""}`;
+    // حط KEY بعد الهيدر وقبل أول EXTINF
+    const rebuilt = [];
+    let keyInserted = false;
+    for (const L of out) {
+      if (!keyInserted && L.startsWith("#EXTINF")) {
+        rebuilt.push(keyLine);
+        keyInserted = true;
+      }
+      // لو كان فيه KEY قديم امسحه
+      if (L.startsWith("#EXT-X-KEY:")) continue;
+      rebuilt.push(L);
+    }
+    if (!keyInserted) rebuilt.splice(1, 0, keyLine);
+    out.length = 0;
+    out.push(...rebuilt);
+  }
   src.mediaSeq = mediaSeq; src.segs = segs; src.playlist = out.join("\n");
 }
 
@@ -5638,13 +5637,11 @@ async function buildVideoSource(videoId, clientHeaders) {
                   method: "POST",
                   headers: {
                     Authorization: `Bearer ${wToken}`,
-                    Accept: "application/octet-stream, application/json, application/vnd.apple.mpegurl, */*",
+                    Accept: "application/json, application/vnd.apple.mpegurl, */*",
                     Origin: CONFIG.STREAM_ORIGIN,
                     Referer: CONFIG.STREAM_REFERER,
                     "User-Agent": CONFIG.STREAM_UA,
-                    "X-Requested-With": CONFIG.STREAM_X_REQUESTED_WITH || "com.mycompany.app.soulbrowser",
                     "x-sw-key-version": String(wKv || 3),
-                    "x-sw-key-license": "1",
                     "Content-Length": "0"
                   },
                   body: ""
